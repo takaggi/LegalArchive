@@ -1,4 +1,4 @@
-"""One private process per open document. Only geometry and counts go back to Qt."""
+"""Per-document process. Geometry, scores and suggested names stay in private memory."""
 import json
 import os
 import sys
@@ -20,7 +20,7 @@ class Session:
         self.require_image = {}
         self.doc = None
 
-    def page(self, page, mode, keywords, enabled, report):
+    def page(self, page, mode, keywords, enabled, report, name_mode="precise", candidates=None):
         rows, regions = [], []
         if mode != "ocr":
             try:
@@ -29,11 +29,11 @@ class Session:
                     self.native[page.number] = zlib.compress(json.dumps(rows,ensure_ascii=False).encode(),2)
                 else:
                     rows = json.loads(zlib.decompress(self.native[page.number]))
-                regions = detect(page, keywords, enabled, rows)
             except Exception:
                 if mode == "text":
                     raise
                 self.require_image[page.number] = True
+            regions = detect(page, keywords, enabled, rows, name_mode=name_mode,candidates=candidates)
         source = "文字" if rows else "无文字"
         if mode == "auto" and page.number not in self.require_image:
             try:
@@ -62,7 +62,8 @@ class Session:
                 self.cache[page.number] = zlib.compress(json.dumps(ocr_rows, ensure_ascii=False).encode(), 2)
             else:
                 ocr_rows = json.loads(zlib.decompress(self.cache[page.number]))
-            regions = merge(regions, match_rows(page, ocr_rows, keywords, enabled, ocr=True))
+            regions = merge(regions, match_rows(page, ocr_rows, keywords, enabled, ocr=True,
+                            name_mode=name_mode,candidates=candidates))
             source = ("混合" if rows else "OCR") + ("·缓存" if hit else "")
             source += "·" + self.model.legal_device.upper()
             if not ocr_rows:
@@ -94,12 +95,17 @@ class Session:
             def report(stage):
                 send("progress", i, stage)
             report("文字提取" if req["mode"] != "ocr" else "图像识别")
-            regions, source = self.page(self.doc[i], req["mode"], keywords, req["enabled"], report)
+            candidates = set()
+            regions, source = self.page(self.doc[i], req["mode"], keywords, req["enabled"], report,
+                                        req.get("name_mode","precise"), candidates)
             if i % 8 == 7:
                 pdf.TOOLS.store_shrink(75)
-            payload = [(r.box, r.label, r.source, r.confidence) if "job" in req
+            payload = [(r.box, r.label, r.source, r.confidence,r.entity_score,r.entity_model) if "job" in req
                        else (r.box, r.label) for r in regions]
-            send("page", i, source, payload)
+            if "job" in req:
+                send("page",i,source,payload,sorted(candidates))
+            else:
+                send("page", i, source, payload)
         if "index" not in req:
             send("done")
 

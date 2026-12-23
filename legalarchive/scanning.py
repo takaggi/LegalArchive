@@ -19,15 +19,21 @@ class Scanning:
     def init_scan(self):
         self.scanning = False
         self.job = 0
+        self.suggestions = set()
+        self.followup = False
         self.force_cpu = False
         self.clock = QTimer(self)
         self.clock.setInterval(250)
         self.clock.timeout.connect(self.update_time)
 
-    def scan(self):
+    def scan(self, checked=False, *, confirmed=()):
         if self.busy or not self.doc:
             return
         self.busy = self.scanning = True
+        self.followup = bool(confirmed)
+        self.extra_marks = set()
+        if not self.followup:
+            self.suggestions.clear()
         self.job += 1
         self.ready = None
         self.paused = self.inflight = False
@@ -47,8 +53,11 @@ class Scanning:
         self.update_status()
         self.message.setText("正在启动本地识别…")
         self.request = dict(path=str(Path(self.doc.name).resolve()), stamp=self.stamp,
-                            mode=self.mode.currentData(), keywords=self.words.toPlainText().splitlines(),
-                            enabled=[k for k, v in self.checks.items() if v.isChecked()], job=self.job)
+                            name_mode=self.name_mode.currentData(),
+                            mode=self.mode.currentData(),keywords=list(confirmed) if self.followup
+                            else self.words.toPlainText().splitlines(),
+                            enabled=[] if self.followup else [k for k,v in self.checks.items() if v.isChecked()],
+                            job=self.job)
         self.next_page()
 
     def start_worker(self):
@@ -130,26 +139,37 @@ class Scanning:
     def apply_page(self):
         if not self.scanning or self.ready is None:
             return
-        i, source, boxes = self.ready
+        i, source, boxes, suggestions = self.ready
         if self.canvas.start is not None and i == self.index:
             # Never tear down the scene between mouse press and release.
             QTimer.singleShot(35, self.apply_page)
             return
         self.ready = None
         self.inflight = False
-        new = [Region(i, tuple(b), name, method, score) for b, name, method, score in boxes]
+        self.suggestions.update(suggestions)
+        new = [Region(i,tuple(b),name,method,score,entity_score,model)
+               for b,name,method,score,entity_score,model in boxes]
         protected = [pdf.Rect(r.box) for r in self.suppressed if r.page == i]
         if protected:
             new = [r for r in new if not any(
                 (pdf.Rect(r.box) & b).get_area() >= .8 * pdf.Rect(r.box).get_area()
                 for b in protected)]
         # Put manual marks last for hit testing. Never replace marks on another page.
-        keep = [r for r in self.regions if r.page != i or r.label == "手动"]
+        if self.followup:
+            keep = self.regions
+            existing = [pdf.Rect(r.box) for r in keep if r.page==i]
+            new = [Region(i,r.box,"人名复查",r.source+" · 已确认关键词",r.confidence)
+                   for r in new if not any((a & pdf.Rect(r.box)).get_area()>=.93*pdf.Rect(r.box).get_area()
+                                           for a in existing)]
+            self.extra_marks.update(new)
+        else:
+            keep = [r for r in self.regions if r.page != i or r.label == "手动"]
         self.regions = new + keep
-        self.stats[i] = (source, len(new))
+        count = sum(r.page==i and r.label!="手动" for r in self.regions)
+        self.stats[i] = (source,count)
         item = self.pages.item(i)
         self.mark_page(i)
-        item.setToolTip(f"最近识别：{source}，{len(new)} 处候选")
+        item.setToolTip(f"最近识别：{source}，{count} 处候选")
         self.completed += 1
         self.total_hits += len(new)
         self.cached += int("缓存" in source)
@@ -162,7 +182,8 @@ class Scanning:
         else:
             self.update_status()
         if self.completed == len(self.doc):
-            self.finish_scan(f"完成 · {self.total_hits} 处 · 缓存复用 {self.cached} 页")
+            action = "全文补标" if self.followup else "完成"
+            self.finish_scan(f"{action} · {self.total_hits} 处 · 缓存复用 {self.cached} 页")
         elif self.paused:
             self.pause_start = monotonic()
             self.message.setText("已暂停")
@@ -195,6 +216,10 @@ class Scanning:
         self.finish_scan(reason or f"已取消 · 保留已完成的 {self.completed} 页")
 
     def finish_scan(self, message):
+        if self.followup and self.extra_marks:
+            self.history = self.history[-49:] + [(self.index, [],self.extra_marks)]
+        self.extra_marks = set()
+        self.followup = False
         self.clock.stop()
         self.update_time()
         self.busy = self.scanning = False

@@ -5,3 +5,6 @@ paddlepaddle==3.3.1
 paddlex==3.4.3
 numpy==2.3.5
 opencv-contrib-python==4.10.0.84
+spacy==3.8.21
+python-crfsuite==0.9.12
+zh-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/zh_core_web_sm-3.8.0/zh_core_web_sm-3.8.0-py3-none-any.whl#sha256=7de3bd267176b9b2a8defb6997c1cd296da16c57b5e712f72ea44a51755421c8

@@ -7,9 +7,9 @@ import pymupdf as pdf
 
 
 RULES = {
-    "人名": r"(?:姓名|经办人|联系人|承办人|申请人|受托人|代理人|律师|原告|被告|证人|签收人|负责人|当事人|委托人|收款人|审判员|书记员|(?:^|[，,。;；])(?=[赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦许何吕张孔曹严华金魏陶姜谢邹苏潘范彭鲁韦马方任袁鲍唐费岑薛雷贺倪汤滕罗毕郝安常傅皮齐康伍余元顾孟黄萧尹姚邵汪毛戴宋庞熊纪舒董梁杜闵季贾江郭林钟徐高夏蔡田胡刘丁邓曾肖程冉陆叶廖阮段白侯龙冉赖谭石崔莫秦龚易武向钱温邱段]))[:：]?(?P<value>[\u3400-\u9fff]{2,4}?)(?=先生|女士|律师|于\d|与|向|诉|系|电话|身份证|性别|[，,。;；、()：:]|$)",
+    "人名": None,
     "发票号码": r"(?:电子)?发票(?:号码|号|编号)[:#]?(?P<value>\d{20}|\d{8,12})(?!\d)",
-    "法定代表人": r"(?:法定代表人|法人代表)[:：]?(?P<value>[\u3400-\u9fff·]{2,16}?)(?=职务|联系电话|身份证|电话|性别|住所|地址|系该|[^\u3400-\u9fff·]|$)",
+    "法定代表人": None,
     "企业住所": r"(?:企业住所|公司住所|注册地址|住所地?|经营场所)[:：]?(?P<value>[^,;。；]{3,100}?)(?=法定代表人|统一社会信用代码|联系电话|电话|邮编|[,;。；]|$)",
     "公司全称": r"(?:原告|被告|申请人|被申请人|上诉人|被上诉人|甲方|乙方|委托人|第三人|名称|诉|与)?(?P<company>[\u3400-\u9fffa-z0-9·&()]{2,60}?(?:股份有限公司|有限责任公司|有限公司|集团公司)(?:[\u3400-\u9fff]{1,12}分公司)?)",
     "案号": r"[(\[〔【](?:19|20)\d{2}[)\]〕】][\u3400-\u9fffa-z0-9]{1,20}?\d{1,12}号",
@@ -29,6 +29,8 @@ class Region:
     label: str = "手动"
     source: str = "人工框选"
     confidence: float | None = None
+    entity_score: float | None = None
+    entity_model: str = ""
 
     def large(self, bounds):
         if self.label == "手动":
@@ -41,8 +43,14 @@ class Region:
                 (self.label in VISUAL_RULES and h > 210))
 
     def describe(self):
-        score = f"OCR 行置信度 {self.confidence:.0%}" if self.confidence is not None else "无模型置信度"
-        return f"{self.label} · {self.source} · {score}"
+        parts = [self.label + " · " + self.source]
+        if self.confidence is not None:
+            parts.append(f"OCR 行转写置信度 {self.confidence:.0%}")
+        if self.entity_score is not None:
+            parts.append(f"人名证据分 {self.entity_score:.3f}（{self.entity_model}，非正确率）")
+        elif len(parts)==1:
+            parts.append("无模型置信度")
+        return "\n".join(parts)
 
 
 def normalize(s):
@@ -107,7 +115,7 @@ def needs_ocr(page, rows, keywords, matches):
     return False
 
 
-def match_rows(page, rows, keywords, enabled, *, ocr=False):
+def match_rows(page, rows, keywords, enabled, *, ocr=False, name_mode="precise", candidates=None):
     chars, positions, spans = [], [], []
     for row, line in enumerate(rows):
         start = len(chars)
@@ -120,7 +128,7 @@ def match_rows(page, rows, keywords, enabled, *, ocr=False):
     content = "".join(chars)
     found = {}
 
-    def add(i, j, label):
+    def add(i, j, label, entity=None):
         groups = []
         for row, bbox, score in positions[i:j]:
             b = pdf.Rect(bbox)
@@ -141,8 +149,16 @@ def match_rows(page, rows, keywords, enabled, *, ocr=False):
             pad = max(3, min(10, rect.height * .23)) if ocr else 2
             rect = ((rect * page.rotation_matrix) + (-pad, -pad, pad, pad)) & page.rect
             if not rect.is_empty:
-                found.setdefault(tuple(rect), Region(page.number, tuple(rect), label,
-                                 "PaddleOCR" if ocr else "PDF 文字层", score))
+                source = "PaddleOCR" if ocr else "PDF 文字层"
+                if entity and ocr and ((i and positions[i-1][:2]==positions[i][:2])
+                        or (j<len(positions) and positions[j-1][:2]==positions[j][:2])):
+                    source += "（整词框需复核）"
+                found.setdefault(tuple(rect), Region(page.number, tuple(rect), label, source, score,
+                                 entity.score if entity else None,
+                                 entity.method+("·身份上下文" if entity.role else "") if entity else ""))
+                if (entity and entity.strong and candidates is not None
+                        and (not ocr or (score is not None and score>=.85))):
+                    candidates.add(content[i:j])
 
     for word in dict.fromkeys(map(normalize, keywords)):
         if not word:
@@ -151,8 +167,16 @@ def match_rows(page, rows, keywords, enabled, *, ocr=False):
         while i >= 0:
             add(i, i + len(word), "关键词")
             i = content.find(word, i+1)
+    if "人名" in enabled or "法定代表人" in enabled:
+        from .people import identify
+        lines = [content[a:b] for a,b in spans]
+        for (start,end),persons in zip(spans,identify(lines,name_mode)):
+            for person in persons:
+                kind = "法定代表人" if person.representative and "法定代表人" in enabled else "人名"
+                if kind in enabled:
+                    add(start+person.start,start+person.end,kind,person)
     for name, pattern in RULES.items():
-        if name not in enabled:
+        if not pattern or name not in enabled:
             continue
         for index, (start, end) in enumerate(spans):
             limit = end
@@ -182,21 +206,23 @@ def merge(regions, additions):
             if (a & b).get_area() >= .60 * max(a.get_area(), b.get_area()) and (
                     a | b).get_area() <= 1.65*min(a.get_area(),b.get_area()):
                 source = old.source if old.source == r.source else "文字层 + OCR"
+                entity = old if old.entity_score is not None else r
                 out[i] = Region(r.page, tuple(a | b), r.label, source,
-                                r.confidence if r.confidence is not None else old.confidence)
+                                r.confidence if r.confidence is not None else old.confidence,
+                                entity.entity_score, entity.entity_model)
                 break
         else:
             out.append(r)
     return out
 
 
-def detect(page, keywords, enabled, rows=None):
+def detect(page, keywords, enabled, rows=None, *, name_mode="precise", candidates=None):
     if rows is None:
         rows = native_rows(page)
     visual = visual_rows(rows)
-    matches = match_rows(page, visual, keywords, enabled)
+    matches = match_rows(page, visual, keywords, enabled,name_mode=name_mode,candidates=candidates)
     if rows != visual:
         # Preserve logical order for vertical writing, columns and line breaks.
-        logical = match_rows(page, rows, keywords, enabled)
+        logical = match_rows(page, rows, keywords, enabled,name_mode=name_mode,candidates=candidates)
         matches = merge(matches, logical)
     return matches

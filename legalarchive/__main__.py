@@ -6,7 +6,7 @@ from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
     QLabel, QListWidget, QListWidgetItem, QPlainTextEdit, QCheckBox, QProgressBar,
-    QFileDialog, QMessageBox, QSplitter, QScrollArea, QAbstractItemView, QComboBox,
+    QFileDialog, QMessageBox, QSplitter, QScrollArea, QAbstractItemView, QComboBox, QDialog,
 )
 from .engine import RULES, render, export
 from .matching import VISUAL_RULES
@@ -53,7 +53,7 @@ def button(title, callback, primary=False):
 class Window(QMainWindow, Scanning):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LegalArchive V0.2.2  ·  律师智能卷宗归档助手")
+        self.setWindowTitle("LegalArchive V0.2.3  ·  律师智能卷宗归档助手")
         self.init_scan()
         self.worker = None
         self.stats = {}
@@ -118,7 +118,7 @@ class Window(QMainWindow, Scanning):
         right.setSpacing(6)
         right.addWidget(label("敏感关键词"))
         self.words = QPlainTextEdit()
-        self.words.setPlaceholderText("每行一个关键词\n例如：张某某\n示例科技有限公司")
+        self.words.setPlaceholderText("每行一个关键词\n例如：张某某")
         self.words.setFixedHeight(66)
         right.addWidget(self.words)
         right.addWidget(label("自动识别"))
@@ -136,14 +136,23 @@ class Window(QMainWindow, Scanning):
             cb.setChecked(True)
             pair.addWidget(cb)
             self.checks[name] = cb
+        self.name_mode = QComboBox()
+        self.name_mode.addItem("人名 · 高精度（默认）","precise")
+        self.name_mode.addItem("人名 · 高召回","recall")
+        self.name_mode.setMinimumHeight(29)
+        right.addWidget(self.name_mode)
+        self.name_hint = label("", "note")
+        self.name_hint.setWordWrap(True)
+        self.name_mode.currentIndexChanged.connect(self.update_name_hint)
+        self.update_name_hint()
+        right.addWidget(self.name_hint)
         self.find = button("识别全部页面", self.scan, True)
         right.addWidget(self.find)
-        note = label("本地识别需复核。重扫保留手动框。", "note")
-        note.setWordWrap(True)
-        right.addWidget(note)
+        self.review_names = button("确认人名并全文复查", self.confirm_names)
+        right.addWidget(self.review_names)
         right.addWidget(label("审核与调整"))
         self.filter = QComboBox()
-        self.filter.addItems(["全部区域", "大框待复核", "关键词", *RULES, *VISUAL_RULES, "手动"])
+        self.filter.addItems(["全部区域", "大框待复核", "关键词", "人名复查", *RULES, *VISUAL_RULES, "手动"])
         self.filter.currentIndexChanged.connect(self.filter_changed)
         self.filter.setMinimumHeight(29)
         right.addWidget(self.filter)
@@ -157,7 +166,8 @@ class Window(QMainWindow, Scanning):
         right.addLayout(review)
         self.info = label("在页面上拖动鼠标即可框选", "note")
         self.info.setWordWrap(True)
-        right.addWidget(self.info)
+        self.info.setStyleSheet("background:#edf6f5; color:#124e50; padding:5px 9px")
+        layout.addWidget(self.info)
         actions = QHBoxLayout()
         self.undo_btn = button("撤销", self.undo)
         self.delete_btn = button("删除选中", self.remove)
@@ -231,6 +241,7 @@ class Window(QMainWindow, Scanning):
 
     def release(self):
         self.stop_worker()
+        self.suggestions.clear()
         self.timing.hide()
         self.doc.close()
         self.doc = None
@@ -318,7 +329,9 @@ class Window(QMainWindow, Scanning):
     def update_status(self):
         self.close_btn.setEnabled(bool(self.doc) and not self.scanning)
         self.find.setEnabled(bool(self.doc) and not self.scanning)
-        for w in [self.open_btn, self.mode, self.words, *self.checks.values()]:
+        self.review_names.setEnabled(bool(self.suggestions) and not self.scanning and bool(self.doc))
+        self.review_names.setText(f"确认人名并全文复查（{len(self.suggestions)}）")
+        for w in [self.open_btn, self.mode, self.name_mode, self.words, *self.checks.values()]:
             w.setEnabled(not self.scanning)
         for w in self.controls:
             w.setEnabled(bool(self.doc))
@@ -341,6 +354,46 @@ class Window(QMainWindow, Scanning):
                                    self.filter.currentText()!="手动" and not self.scanning
                                    and not self.preview.isChecked()))
         self.filter.setEnabled(not self.preview.isChecked())
+
+    def update_name_hint(self):
+        self.name_hint.setText("优先减少误报，独立短姓名可能遗漏，请逐页复核。" if
+                              self.name_mode.currentData()=="precise" else
+                              "扩大人名候选范围，短词可能误报，请逐项复核。")
+
+    def confirm_names(self):
+        if not self.suggestions or self.busy:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("确认人名候选")
+        dialog.resize(420,460)
+        layout = QVBoxLayout(dialog)
+        hint = label("仅勾选确定的人名。按当前识别模式全文查找同名文字，保留已有框。"
+                     "同名不一定是同一人，新增区域可按「人名复查」筛选。","note")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        names = QListWidget()
+        layout.addWidget(names)
+        for name in sorted(self.suggestions):
+            item = QListWidgetItem(name,names)
+            item.setCheckState(Qt.Unchecked)
+        ok = button("按勾选姓名全文补标",dialog.accept,True)
+        ok.setEnabled(False)
+        names.itemChanged.connect(lambda:ok.setEnabled(any(
+            names.item(i).checkState()==Qt.Checked for i in range(names.count()))))
+        layout.addWidget(ok)
+        layout.addWidget(button("取消",dialog.reject))
+        accepted = dialog.exec()==QDialog.Accepted
+        chosen = [names.item(i).text() for i in range(names.count())
+                  if names.item(i).checkState()==Qt.Checked] if accepted else []
+        names.clear()
+        dialog.deleteLater()
+        if chosen:
+            if self.preview.isChecked():
+                self.preview.setChecked(False)
+                self.thumbnails()
+                self.refresh()
+            self.filter.setCurrentIndex(0)
+            self.scan(confirmed=chosen)
 
     def matches(self, r):
         kind = self.filter.currentText()
@@ -375,7 +428,7 @@ class Window(QMainWindow, Scanning):
     def selection(self, region):
         self.delete_btn.setEnabled(region is not None)
         self.info.setText(("大框待复核 · " if region.large(self.dimensions[region.page]) else "") +
-                          region.describe() if region else
+                          region.describe().replace("\n","     |     ") if region else
                           "预览和导出包含全部标记" if self.preview.isChecked() else "点击区域查看类别、来源和置信度")
 
     def jump(self, offset):
