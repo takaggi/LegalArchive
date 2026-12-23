@@ -32,8 +32,13 @@ def export(doc, target, regions, progress=lambda n: None):
         for i, page in enumerate(doc):
             pix = render(page, 3, by_page[i])
             p = out.new_page(width=page.rect.width, height=page.rect.height)
-            p.insert_image(p.rect, pixmap=pix, keep_proportion=False)
+            xref = p.insert_image(p.rect, pixmap=pix, keep_proportion=False)
+            # Avoid retaining RGB buffers for the entire document until save.
+            if out.xref_get_key(xref, "Filter")[0] == "null":
+                out.update_stream(xref, pix.samples, compress=True)
             del pix
+            if i % 8 == 7:
+                pdf.TOOLS.store_shrink(75)
             progress(i + 1)
         data = out.tobytes(garbage=4, deflate=True)
     with target.open("xb") as stream:

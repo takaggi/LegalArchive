@@ -61,7 +61,7 @@ def test_privacy(sample):
         assert doc[1].get_images() and EMAIL in doc[1].get_text()
         marks = []
         for page in doc:
-            original_rules = set(RULES) - {"公司全称", "案号"}
+            original_rules = {"身份证号", "手机号", "银行卡号", "电子邮箱", "统一社会信用代码"}
             detected = detect(page, LINES[1:3]+[NAME], original_rules)
             assert len(detected) == 9
             assert {m.label for m in detected} == original_rules | {"关键词"}
@@ -164,7 +164,7 @@ def test_ui(sample, monkeypatch):
     w.find.click()
     assert w.cancel.isVisible()
     w.cancel.click()
-    assert not w.busy and w.worker is None and w.regions == saved
+    assert not w.busy and w.worker is not None and w.regions == saved
     w.regions.clear()
     w.close()
 

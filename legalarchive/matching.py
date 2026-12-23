@@ -8,6 +8,9 @@ import pymupdf as pdf
 
 
 RULES = {
+    "发票号码": r"(?:电子)?发票(?:号码|号|编号)[:#]?(?P<value>\d{20}|\d{8,12})(?!\d)",
+    "法定代表人": r"(?:法定代表人|法人代表)[:：]?(?P<value>[\u3400-\u9fff·]{2,16}?)(?=职务|联系电话|身份证|电话|性别|住所|地址|系该|[^\u3400-\u9fff·]|$)",
+    "企业住所": r"(?:企业住所|公司住所|注册地址|住所地?|经营场所)[:：]?(?P<value>[^,;。；]{3,100}?)(?=法定代表人|统一社会信用代码|联系电话|电话|邮编|[,;。；]|$)",
     "公司全称": r"(?:原告|被告|申请人|被申请人|上诉人|被上诉人|甲方|乙方|委托人|第三人|名称|诉|与)?(?P<company>[\u3400-\u9fffa-z0-9·&()]{2,60}?(?:股份有限公司|有限责任公司|有限公司|集团公司)(?:[\u3400-\u9fff]{1,12}分公司)?)",
     "案号": r"[(\[〔【](?:19|20)\d{2}[)\]〕】][\u3400-\u9fffa-z0-9]{1,20}?\d{1,12}号",
     "身份证号": r"(?<!\d)(?:\d{6}(?:19|20)\d{9}[\dx]|\d{15})(?!\d)",
@@ -16,6 +19,7 @@ RULES = {
     "电子邮箱": r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
     "统一社会信用代码": r"(?<![a-z0-9])[0-9a-hj-npqrtuwxy]{18}(?![a-z0-9])",
 }
+VISUAL_RULES = ("二维码", "印章")
 
 
 @dataclass(frozen=True)
@@ -118,14 +122,17 @@ def match_rows(page, rows, keywords, enabled, *, ocr=False):
             continue
         for index, (start, end) in enumerate(spans):
             limit = end
+            if index+1 < len(spans) and content[start:end].rstrip(":").endswith(
+                    ("发票号码", "法定代表人", "企业住所", "住所", "注册地址")) and "?P<value>" in pattern:
+                limit = spans[index+1][1]
             if name in ("公司全称", "案号") and index + 1 < len(spans):
                 after = content[end:spans[index+1][1]]
                 if name == "案号" or (content[start:end].endswith(("有限", "股份", "有限责任", "有限公"))
                                      and after.startswith(("公司", "有限公司", "责任公司", "司"))):
                     limit = spans[index+1][1]
             for m in re.finditer(pattern, content[start:limit]):
-                a, b = m.span("company" if name == "公司全称" else 0)
-                if start + a < end:
+                a, b = m.span(m.lastgroup or 0)
+                if start + m.start() < end:
                     add(start+a, start+b, name)
     return list(found.values())
 

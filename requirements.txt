@@ -4,3 +4,4 @@ paddleocr==3.4.1
 paddlepaddle==3.3.1
 paddlex==3.4.3
 numpy==2.3.5
+opencv-contrib-python==4.10.0.84

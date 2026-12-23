@@ -47,19 +47,17 @@ def read_page(model, page):
     import pymupdf as pdf
     from .matching import normalize
 
-    def recognize(displayed):
-        scale = min(3.0, 2700 / max(page.rect.width, page.rect.height))
-        matrix = pdf.Matrix(scale, scale)
-        if not displayed:
-            matrix = page.derotation_matrix * matrix
+    def recognize(angle):
+        scale = min(3.0, 2100 / max(page.rect.width, page.rect.height))
+        transform = pdf.Matrix(scale, scale).prerotate(angle)
+        matrix = page.derotation_matrix * transform
         pix = page.get_pixmap(matrix=matrix, alpha=False)
-        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        img = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, 3)
         result = model.predict(img[:, :, ::-1].copy())[0]
 
         def coords(box):
             r = pdf.Rect(*map(float, box))
-            r = (r + (pix.x, pix.y, pix.x, pix.y)) * ~pdf.Matrix(scale, scale)
-            return tuple(r * page.derotation_matrix if displayed else r)
+            return tuple((r + (pix.x, pix.y, pix.x, pix.y)) * ~transform)
 
         rows = []
         for i, text in enumerate(result["rec_texts"]):
@@ -77,12 +75,18 @@ def read_page(model, page):
                 rows.append(row)
             elif text:
                 rows.append([(text, coords(line))])
-        quality = sum(len(t)*float(s) for t, s in zip(result["rec_texts"], result["rec_scores"]))
-        return rows, quality
+        scores = list(zip(result["rec_texts"], result["rec_scores"]))
+        total = sum(len(t) for t, _ in scores)
+        quality = sum(len(t)*float(s)**3 for t, s in scores)
+        vertical = any(b[3]-b[1] > 2*(b[2]-b[0]) for b in result["rec_boxes"])
+        return rows, quality, total and quality / total > .78 and not vertical
 
-    rows, score = recognize(False)
-    if page.rotation:
-        alt, other = recognize(True)
-        if other > score:
-            rows = alt
-    return rows
+    # Undo PDF rotation first. Only retry a low-confidence or vertical bitmap.
+    best, score = [], -1
+    for angle in dict.fromkeys((0, page.rotation, 180, 90, 270)):
+        rows, quality, confident = recognize(angle)
+        if quality > score:
+            best, score = rows, quality
+        if confident:
+            break
+    return best

@@ -1,15 +1,16 @@
 from pathlib import Path
 import sys
-import json
 import pymupdf as pdf
-from PySide6.QtCore import Qt, QSize, QEventLoop, QProcess
+from PySide6.QtCore import Qt, QSize, QEventLoop
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
     QLabel, QListWidget, QListWidgetItem, QPlainTextEdit, QCheckBox, QProgressBar,
     QFileDialog, QMessageBox, QSplitter, QScrollArea, QAbstractItemView, QComboBox,
 )
-from .engine import RULES, Region, render, export
+from .engine import RULES, render, export
+from .matching import VISUAL_RULES
+from .scanning import Scanning
 from .canvas import Canvas, bitmap
 
 STYLE = """
@@ -49,10 +50,11 @@ def button(title, callback, primary=False):
     return b
 
 
-class Window(QMainWindow):
+class Window(QMainWindow, Scanning):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LegalArchive V0.2  ·  律师智能卷宗归档助手")
+        self.setWindowTitle("LegalArchive V0.2.1  ·  律师智能卷宗归档助手")
+        self.init_scan()
         self.worker = None
         self.stats = {}
         self.setAcceptDrops(True)
@@ -126,7 +128,7 @@ class Window(QMainWindow):
         self.mode.setMinimumHeight(32)
         right.addWidget(self.mode)
         self.checks = {}
-        for i, name in enumerate(RULES):
+        for i, name in enumerate([*RULES, *VISUAL_RULES]):
             if not i % 2:
                 pair = QHBoxLayout()
                 right.addLayout(pair)
@@ -163,8 +165,11 @@ class Window(QMainWindow):
         bottom = QHBoxLayout()
         self.cancel = button("取消识别", self.cancel_scan)
         self.cancel.hide()
-        self.split = split
-        self.bar = bar
+        self.pause = button("暂停", self.toggle_pause)
+        self.pause.hide()
+        self.timing = label("", "note")
+        self.timing.hide()
+        layout.addWidget(self.timing)
         layout.addLayout(bottom)
         self.status = label("", "note")
         self.message = label("仅本地处理", "note")
@@ -174,6 +179,7 @@ class Window(QMainWindow):
         for w in (self.status, self.message, self.progress):
             bottom.addWidget(w)
         bottom.insertStretch(1)
+        bottom.addWidget(self.pause)
         bottom.addWidget(self.cancel)
         for seq, func in [("Ctrl+O", self.choose), ("Ctrl+Z", self.undo), ("Delete", self.remove)]:
             shortcut = QShortcut(seq, self)
@@ -202,7 +208,7 @@ class Window(QMainWindow):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def closeEvent(self, event):
-        if self.busy and self.worker is not None:
+        if self.scanning:
             self.cancel_scan()
         if self.busy or not self.confirm():
             event.ignore()
@@ -211,6 +217,7 @@ class Window(QMainWindow):
 
     def release(self):
         self.stop_worker()
+        self.timing.hide()
         self.doc.close()
         self.doc = None
         self.regions, self.history, self.icons, self.stats = [], [], [], {}
@@ -265,6 +272,8 @@ class Window(QMainWindow):
                 icons = []
                 for i, page in enumerate(doc):
                     icons.append(QIcon(bitmap(render(page, min(102/page.rect.width, 136/page.rect.height)))))
+                    if i % 8 == 7:
+                        pdf.TOOLS.store_shrink(75)
                     self.tick(i+1)
             except Exception:
                 doc.close()
@@ -288,8 +297,11 @@ class Window(QMainWindow):
         self.task("正在生成缩略图", read)
 
     def update_status(self):
-        self.close_btn.setEnabled(bool(self.doc))
-        for w in self.controls + [self.find]:
+        self.close_btn.setEnabled(bool(self.doc) and not self.scanning)
+        self.find.setEnabled(bool(self.doc) and not self.scanning)
+        for w in [self.open_btn, self.mode, self.words, *self.checks.values()]:
+            w.setEnabled(not self.scanning)
+        for w in self.controls:
             w.setEnabled(bool(self.doc))
         n = len(self.doc) if self.doc else 0
         self.prev.setEnabled(self.index > 0)
@@ -297,7 +309,7 @@ class Window(QMainWindow):
         auto = sum(r.label != "手动" for r in self.regions)
         here = sum(r.page == self.index for r in self.regions)
         self.status.setText(f"第 {self.index+1 if n else 0} / {n} 页     自动识别 {auto} 处     手动 {len(self.regions)-auto} 处     本页 {here} 处")
-        self.save.setEnabled(bool(self.regions))
+        self.save.setEnabled(bool(self.regions) and not self.scanning)
         self.undo_btn.setEnabled(bool(self.history))
         self.delete_btn.setEnabled(self.canvas.active is not None)
         self.percent.setText(f"{self.zoom:.0%}")
@@ -326,18 +338,26 @@ class Window(QMainWindow):
         self.zoom = max(.05, min(4, value))
         self.refresh()
 
+    def thumbnail(self, i):
+        from PySide6.QtGui import QPainter
+        from PySide6.QtCore import QRectF
+        icon = self.icons[i]
+        marks = [r for r in self.regions if r.page == i]
+        if self.preview.isChecked() and marks:
+            pix = icon.pixmap(self.pages.iconSize()).copy()
+            rect = self.doc[i].rect
+            painter = QPainter(pix)
+            painter.scale(pix.width()/rect.width, pix.height()/rect.height)
+            for r in marks:
+                x,y,a,b = r.box
+                painter.fillRect(QRectF(x,y,a-x,b-y), Qt.black)
+            painter.end()
+            icon = QIcon(pix)
+        self.pages.item(i).setIcon(icon)
+
     def thumbnails(self):
-        grouped = {}
-        if self.preview.isChecked():
-            for r in self.regions:
-                grouped.setdefault(r.page, []).append(r)
-        for i, original in enumerate(self.icons):
-            icon = original
-            if i in grouped:
-                page = self.doc[i]
-                scale = min(102/page.rect.width, 136/page.rect.height)
-                icon = QIcon(bitmap(render(page, scale, grouped[i])))
-            self.pages.item(i).setIcon(icon)
+        for i in range(len(self.icons)):
+            self.thumbnail(i)
 
     def toggle_preview(self):
         self.thumbnails()
@@ -357,7 +377,11 @@ class Window(QMainWindow):
 
     def replace(self, regions, active=None):
         if self.regions != regions:
-            self.history = self.history[-49:] + [(self.index, self.regions)]
+            old, new = set(self.regions), set(regions)
+            removed = [r for r in self.regions if r not in new]
+            if self.scanning:
+                self.suppressed.update(r for r in removed if r.label != "手动")
+            self.history = self.history[-49:] + [(self.index, removed, new-old)]
             self.regions = regions
         self.refresh(active=active)
 
@@ -365,116 +389,21 @@ class Window(QMainWindow):
         self.replace([r for r in self.regions if r not in (old, new)] + [new], new)
 
     def remove(self):
-        if not self.busy and self.canvas.active and not self.words.hasFocus():
+        if self.canvas.active and not self.words.hasFocus():
             self.replace([r for r in self.regions if r != self.canvas.active])
 
     def undo(self):
-        if self.busy:
-            return
         if self.words.hasFocus():
             self.words.undo()
         elif self.history:
-            i, self.regions = self.history.pop()
+            i, removed, added = self.history.pop()
+            self.regions = [r for r in self.regions if r not in added and r not in removed] + removed
+            if self.scanning:
+                self.suppressed.difference_update(removed)
             if self.preview.isChecked():
                 self.thumbnails()
             self.pages.setCurrentRow(i)
             self.refresh()
-
-    def scan(self):
-        if self.busy or not self.doc:
-            return
-        self.busy = True
-        self.split.setEnabled(False)
-        for i in range(self.bar.count()):
-            widget = self.bar.itemAt(i).widget()
-            if widget:
-                widget.setEnabled(False)
-        self.cancel.show()
-        self.progress.setRange(0, len(self.doc))
-        self.progress.setValue(0)
-        self.message.setText("正在启动本地识别…")
-        self.pending, self.pending_stats = [], {}
-        if self.worker is None:
-            child = QProcess(self)
-            self.worker = child
-            child.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
-            child.setStandardErrorFile(QProcess.nullDevice())
-            child.readyReadStandardOutput.connect(self.events_ready)
-            child.errorOccurred.connect(self.worker_error)
-            child.finished.connect(self.worker_error)
-            child.start(str(Path(sys.executable).with_name("python.exe")),
-                        ["-E", "-s", "-m", "legalarchive.worker"])
-        request = dict(path=str(Path(self.doc.name).resolve()), stamp=self.stamp,
-                       mode=self.mode.currentData(), keywords=self.words.toPlainText().splitlines(),
-                       enabled=[k for k, v in self.checks.items() if v.isChecked()])
-        if self.worker and self.worker.write(json.dumps(request).encode("ascii")+b"\n") < 0:
-            self.cancel_scan("无法发送识别任务")
-
-    def events_ready(self):
-        child = self.sender()
-        while self.worker is child and child.canReadLine():
-            try:
-                event, *args = json.loads(bytes(child.readLine()))
-            except ValueError:
-                self.cancel_scan("本地识别进程异常")
-                return
-            if event == "progress":
-                i, stage = args
-                self.message.setText(f"{stage} · 第 {i+1}/{len(self.doc)} 页")
-            elif event == "page":
-                i, source, boxes = args
-                self.pending_stats[i] = (source, len(boxes))
-                self.pending.extend(Region(i, tuple(b), name) for b, name in boxes)
-                self.progress.setValue(i+1)
-            elif event == "done":
-                if len(self.pending_stats) != len(self.doc):
-                    self.cancel_scan("识别结果不完整")
-                    return
-                self.stats = self.pending_stats
-                for i, (source, count) in self.stats.items():
-                    item = self.pages.item(i)
-                    item.setText(f"第 {i+1} 页 · {count} 处")
-                    item.setToolTip(f"最近识别：{source}，{count} 处候选")
-                self.preview.setChecked(False)
-                self.thumbnails()
-                self.replace([r for r in self.regions if r.label == "手动"] + self.pending)
-                count = len(self.pending)
-                cached = sum("缓存" in source for source, _ in self.stats.values())
-                self.finish_scan(f"完成 · {count} 处 · 缓存复用 {cached} 页")
-                if not count:
-                    QMessageBox.information(self, "未找到匹配",
-                        "未找到自动匹配项。请检查关键词、切换 OCR 图像识别或手动框选。")
-            elif event == "error":
-                self.cancel_scan(args[0])
-                QMessageBox.warning(self, "识别未完成", args[0])
-
-    def stop_worker(self):
-        child, self.worker = self.worker, None
-        if child:
-            child.kill()
-            child.waitForFinished(1500)
-            child.deleteLater()
-
-    def worker_error(self, *args):
-        if self.sender() is self.worker:
-            self.cancel_scan("识别进程退出，请重试")
-
-    def cancel_scan(self, reason=False):
-        self.stop_worker()
-        self.progress.setValue(0)
-        self.finish_scan(reason or "已取消 · 保留原标记")
-
-    def finish_scan(self, message):
-        self.pending, self.pending_stats = [], {}
-        self.busy = False
-        self.cancel.hide()
-        self.split.setEnabled(True)
-        for i in range(self.bar.count()):
-            widget = self.bar.itemAt(i).widget()
-            if widget:
-                widget.setEnabled(True)
-        self.message.setText(message)
-        self.update_status()
 
     def save_as(self):
         path, _ = QFileDialog.getSaveFileName(self, "另存为新文件", str(Path(self.doc.name).with_name(
