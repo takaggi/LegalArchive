@@ -61,9 +61,10 @@ def test_privacy(sample):
         assert doc[1].get_images() and EMAIL in doc[1].get_text()
         marks = []
         for page in doc:
-            detected = detect(page, LINES[1:3]+[NAME], RULES)
+            original_rules = set(RULES) - {"公司全称", "案号"}
+            detected = detect(page, LINES[1:3]+[NAME], original_rules)
             assert len(detected) == 9
-            assert {m.label for m in detected} == set(RULES) | {"关键词"}
+            assert {m.label for m in detected} == original_rules | {"关键词"}
             marks.extend(detected)
             marks.append(Region(page.number, tuple(pdf.Rect(50, 490, 145, 570)*page.rotation_matrix)))
         with pytest.raises(FileExistsError):
@@ -119,7 +120,10 @@ def test_ui(sample, monkeypatch):
     assert enter.isAccepted()
     w.dropEvent(QDropEvent(QPointF(10,10), *args))
     w.words.setPlainText(NAME)
+    w.mode.setCurrentIndex(1)
+    w.checks["公司全称"].setChecked(False)
     w.find.click()
+    wait_scan(w)
     assert len(w.regions) == 21
     w.next.click()
     assert w.index == 1
@@ -146,7 +150,7 @@ def test_ui(sample, monkeypatch):
     assert c.preview
     assert w.pages.item(0).icon().cacheKey() != w.icons[0].cacheKey()
     w.preview.click()
-    w.grab().save(".cache/ui.png")
+    w.grab().save(".cache/ui02.png")
     from PySide6.QtWidgets import QFileDialog
     output = sample.with_name("gui.pdf")
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(output), ""))
@@ -154,8 +158,60 @@ def test_ui(sample, monkeypatch):
     w.save.click()
     with pdf.open(output) as result:
         assert len(result) == 3 and not result[1].get_text()
-        result[0].get_pixmap().save(".cache/result.png")
+        result[0].get_pixmap().save(".cache/result02.png")
+    saved = w.regions.copy()
+    w.mode.setCurrentIndex(2)
+    w.find.click()
+    assert w.cancel.isVisible()
+    w.cancel.click()
+    assert not w.busy and w.worker is None and w.regions == saved
     w.regions.clear()
+    w.close()
+
+
+def wait_scan(w):
+    from time import monotonic
+    deadline = monotonic() + 90
+    while w.busy and monotonic() < deadline:
+        QTest.qWait(30)
+    assert not w.busy and w.worker is not None, w.message.text()
+
+
+def test_live_ocr_ui(tmp_path, monkeypatch):
+    from test_v02 import make_demo
+    from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtCore import QTimer
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: None)
+    app = QApplication.instance() or QApplication([])
+    sample = tmp_path / "中文扫描样本.pdf"
+    make_demo(sample)
+    w = Window()
+    w.setAttribute(Qt.WA_DontShowOnScreen)
+    w.show()
+    app.processEvents()
+    w.load(str(sample))
+    w.words.setPlainText("有限公司")
+    ticks = []
+    QTimer.singleShot(50, lambda: ticks.append(w.busy))
+    w.find.click()
+    wait_scan(w)
+    assert ticks == [True]
+    assert len(w.stats) == 6 and all(n >= 2 for _, n in w.stats.values())
+    w.words.setPlainText("科技")
+    w.find.click()
+    wait_scan(w)
+    assert all("缓存" in w.stats[i][0] for i in range(1, 6))
+    w.pages.setCurrentRow(2)
+    w.scale(1.6)
+    for region, item in w.canvas.items_map.items():
+        assert all(abs(a*1.6-b) < .01 for a,b in zip(region.box, item.rect().getCoords()))
+    w.preview.click()
+    assert w.canvas.preview and w.canvas.zoom == 1.6
+    monkeypatch.setattr(w, "confirm", lambda: True)
+    w.close_btn.click()
+    assert not w.doc and not w.stats and not w.history and not w.regions
+    assert w.worker is None and not w.words.toPlainText()
     w.close()
 
 

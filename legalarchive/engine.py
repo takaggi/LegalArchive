@@ -1,70 +1,8 @@
 """All regions use displayed page coordinates in points, including page rotation."""
 from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
-import re
-import unicodedata
-
 import pymupdf as pdf
-
-
-RULES = {
-    "身份证号": r"(?<!\d)(?:\d{6}(?:19|20)\d{9}[\dXx]|\d{15})(?!\d)",
-    "手机号": r"(?<!\d)(?:(?:\+?86)-?)?1[3-9]\d-?\d{4}-?\d{4}(?!\d)",
-    "银行卡号": r"(?<!\d)(?:\d-?){15,18}\d(?![\dx])",
-    "电子邮箱": r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
-    "统一社会信用代码": r"(?<![A-Za-z0-9])[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{18}(?![A-Za-z0-9])",
-}
-
-
-@dataclass(frozen=True)
-class Region:
-    page: int
-    box: tuple[float, float, float, float]
-    label: str = "手动"
-
-
-def normalize(s):
-    return "".join(unicodedata.normalize("NFKC", s).casefold().split())
-
-
-def detect(page, keywords, enabled):
-    text = []
-    positions = []
-    lines = (line for b in page.get_text("rawdict", flags=pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]
-             for line in b.get("lines", []))
-    spans = []
-    for row, line in enumerate(lines):
-        start = len(text)
-        for span in line["spans"]:
-            for c in span["chars"]:
-                for ch in normalize(c["c"]):
-                    text.append(ch)
-                    positions.append((row, c["bbox"]))
-        spans.append((start, len(text)))
-    content = "".join(text)
-    found = {}
-
-    def add(i, j, label):
-        groups = defaultdict(pdf.Rect)
-        for row, bbox in positions[i:j]:
-            groups[row] |= pdf.Rect(bbox)
-        for rect in groups.values():
-            rect = ((rect * page.rotation_matrix) + (-2, -2, 2, 2)) & page.rect
-            if not rect.is_empty:
-                found.setdefault(tuple(rect), Region(page.number, tuple(rect), label))
-
-    for word in set(map(normalize, keywords)) - {""}:
-        i = content.find(word)
-        while i >= 0:
-            add(i, i + len(word), "关键词")
-            i = content.find(word, i + 1)
-    for name, pattern in RULES.items():
-        if name in enabled:
-            for start, end in spans:
-                for m in re.finditer(pattern, content[start:end]):
-                    add(start + m.start(), start + m.end(), name)
-    return list(found.values())
+from .matching import RULES, Region, detect, normalize
 
 
 def render(page, scale, regions=()):

@@ -1,14 +1,15 @@
 from pathlib import Path
 import sys
+import json
 import pymupdf as pdf
-from PySide6.QtCore import Qt, QSize, QEventLoop
+from PySide6.QtCore import Qt, QSize, QEventLoop, QProcess
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
     QLabel, QListWidget, QListWidgetItem, QPlainTextEdit, QCheckBox, QProgressBar,
-    QFileDialog, QMessageBox, QSplitter, QScrollArea, QAbstractItemView,
+    QFileDialog, QMessageBox, QSplitter, QScrollArea, QAbstractItemView, QComboBox,
 )
-from .engine import RULES, detect, render, export
+from .engine import RULES, Region, render, export
 from .canvas import Canvas, bitmap
 
 STYLE = """
@@ -51,7 +52,9 @@ def button(title, callback, primary=False):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LegalArchive  ·  律师智能卷宗归档助手")
+        self.setWindowTitle("LegalArchive V0.2  ·  律师智能卷宗归档助手")
+        self.worker = None
+        self.stats = {}
         self.setAcceptDrops(True)
         screen = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1280, screen.width()-30), min(840, screen.height()-48))
@@ -69,8 +72,10 @@ class Window(QMainWindow):
         bar.addWidget(label("  /  PDF 脱敏   ", "note"))
         self.open_btn = button("打开 PDF", self.choose, True)
         bar.addWidget(self.open_btn)
+        self.close_btn = button("关闭文件", self.close_file)
+        bar.addWidget(self.close_btn)
         self.filename = label("未导入文件", "note")
-        self.filename.setMaximumWidth(190)
+        self.filename.setMaximumWidth(130)
         bar.addWidget(self.filename)
         bar.addStretch()
         self.prev = button("上一页", lambda: self.jump(-1))
@@ -112,18 +117,26 @@ class Window(QMainWindow):
         right.addWidget(label("敏感关键词"))
         self.words = QPlainTextEdit()
         self.words.setPlaceholderText("每行一个关键词\n例如：张某某\n示例科技有限公司")
-        self.words.setFixedHeight(100)
+        self.words.setFixedHeight(76)
         right.addWidget(self.words)
         right.addWidget(label("自动识别"))
+        self.mode = QComboBox()
+        for title, key in [("混合智能识别", "auto"), ("PDF 文字层识别", "text"), ("OCR 图像识别", "ocr")]:
+            self.mode.addItem(title, key)
+        self.mode.setMinimumHeight(32)
+        right.addWidget(self.mode)
         self.checks = {}
-        for name in RULES:
+        for i, name in enumerate(RULES):
+            if not i % 2:
+                pair = QHBoxLayout()
+                right.addLayout(pair)
             cb = QCheckBox(name)
             cb.setChecked(True)
-            right.addWidget(cb)
+            pair.addWidget(cb)
             self.checks[name] = cb
         self.find = button("识别全部页面", self.scan, True)
         right.addWidget(self.find)
-        note = label("只识别已有文字层，可能漏检或误报。重新识别将替换自动结果，保留手动框。", "note")
+        note = label("本地识别可能漏检或误报。重新识别会替换自动结果，保留手动框。", "note")
         note.setWordWrap(True)
         right.addWidget(note)
         right.addWidget(label("审核与调整"))
@@ -148,6 +161,10 @@ class Window(QMainWindow):
         split.setSizes([158, 815, 279])
         split.setStretchFactor(1, 1)
         bottom = QHBoxLayout()
+        self.cancel = button("取消识别", self.cancel_scan)
+        self.cancel.hide()
+        self.split = split
+        self.bar = bar
         layout.addLayout(bottom)
         self.status = label("", "note")
         self.message = label("仅本地处理", "note")
@@ -157,6 +174,7 @@ class Window(QMainWindow):
         for w in (self.status, self.message, self.progress):
             bottom.addWidget(w)
         bottom.insertStretch(1)
+        bottom.addWidget(self.cancel)
         for seq, func in [("Ctrl+O", self.choose), ("Ctrl+Z", self.undo), ("Delete", self.remove)]:
             shortcut = QShortcut(seq, self)
             shortcut.activated.connect(func)
@@ -172,6 +190,8 @@ class Window(QMainWindow):
             self.load(event.mimeData().urls()[0].toLocalFile())
 
     def choose(self):
+        if self.busy:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "打开本地 PDF", str(Path.cwd()), "PDF (*.pdf)")
         if path:
             self.load(path)
@@ -182,10 +202,33 @@ class Window(QMainWindow):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def closeEvent(self, event):
+        if self.busy and self.worker is not None:
+            self.cancel_scan()
         if self.busy or not self.confirm():
             event.ignore()
         elif self.doc:
-            self.doc.close()
+            self.release()
+
+    def release(self):
+        self.stop_worker()
+        self.doc.close()
+        self.doc = None
+        self.regions, self.history, self.icons, self.stats = [], [], [], {}
+        self.pages.clear()
+        self.canvas.display_empty()
+        self.words.clear()
+        self.words.document().clearUndoRedoStacks()
+        self.preview.setChecked(False)
+        self.filename.setText("未导入文件")
+        self.index = 0
+
+    def close_file(self):
+        if self.doc and not self.busy and self.confirm():
+            self.release()
+            self.canvas.scene().addText("打开 PDF 或拖放文件到这里")
+            self.progress.setValue(0)
+            self.message.setText("文件及识别缓存已关闭")
+            self.update_status()
 
     def tick(self, n):
         self.progress.setValue(n)
@@ -209,10 +252,11 @@ class Window(QMainWindow):
             self.update_status()
 
     def load(self, path):
-        if not path or not self.confirm():
+        if self.busy or not path or not self.confirm():
             return
 
         def read():
+            stat = Path(path).stat()
             doc = pdf.open(path)
             try:
                 if not doc.is_pdf or doc.needs_pass or not len(doc):
@@ -226,8 +270,9 @@ class Window(QMainWindow):
                 doc.close()
                 raise
             if self.doc:
-                self.doc.close()
+                self.release()
             self.doc = doc
+            self.stamp = [stat.st_size, stat.st_mtime_ns]
             self.icons = icons
             self.regions, self.history = [], []
             self.preview.setChecked(False)
@@ -243,6 +288,7 @@ class Window(QMainWindow):
         self.task("正在生成缩略图", read)
 
     def update_status(self):
+        self.close_btn.setEnabled(bool(self.doc))
         for w in self.controls + [self.find]:
             w.setEnabled(bool(self.doc))
         n = len(self.doc) if self.doc else 0
@@ -319,10 +365,12 @@ class Window(QMainWindow):
         self.replace([r for r in self.regions if r not in (old, new)] + [new], new)
 
     def remove(self):
-        if self.canvas.active and not self.words.hasFocus():
+        if not self.busy and self.canvas.active and not self.words.hasFocus():
             self.replace([r for r in self.regions if r != self.canvas.active])
 
     def undo(self):
+        if self.busy:
+            return
         if self.words.hasFocus():
             self.words.undo()
         elif self.history:
@@ -333,20 +381,100 @@ class Window(QMainWindow):
             self.refresh()
 
     def scan(self):
-        def work():
-            regions = [r for r in self.regions if r.label == "手动"]
-            enabled = [name for name, box in self.checks.items() if box.isChecked()]
-            keywords = self.words.toPlainText().splitlines()
-            for i, page in enumerate(self.doc):
-                regions.extend(detect(page, keywords, enabled))
-                self.tick(i+1)
-            self.preview.setChecked(False)
-            self.thumbnails()
-            self.replace(regions)
-            if not regions:
-                QMessageBox.information(self, "未找到匹配", "未检测到匹配文字，请人工检查图片及扫描页面。")
+        if self.busy or not self.doc:
+            return
+        self.busy = True
+        self.split.setEnabled(False)
+        for i in range(self.bar.count()):
+            widget = self.bar.itemAt(i).widget()
+            if widget:
+                widget.setEnabled(False)
+        self.cancel.show()
+        self.progress.setRange(0, len(self.doc))
+        self.progress.setValue(0)
+        self.message.setText("正在启动本地识别…")
+        self.pending, self.pending_stats = [], {}
+        if self.worker is None:
+            child = QProcess(self)
+            self.worker = child
+            child.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
+            child.setStandardErrorFile(QProcess.nullDevice())
+            child.readyReadStandardOutput.connect(self.events_ready)
+            child.errorOccurred.connect(self.worker_error)
+            child.finished.connect(self.worker_error)
+            child.start(str(Path(sys.executable).with_name("python.exe")),
+                        ["-E", "-s", "-m", "legalarchive.worker"])
+        request = dict(path=str(Path(self.doc.name).resolve()), stamp=self.stamp,
+                       mode=self.mode.currentData(), keywords=self.words.toPlainText().splitlines(),
+                       enabled=[k for k, v in self.checks.items() if v.isChecked()])
+        if self.worker and self.worker.write(json.dumps(request).encode("ascii")+b"\n") < 0:
+            self.cancel_scan("无法发送识别任务")
 
-        self.task("正在识别", work)
+    def events_ready(self):
+        child = self.sender()
+        while self.worker is child and child.canReadLine():
+            try:
+                event, *args = json.loads(bytes(child.readLine()))
+            except ValueError:
+                self.cancel_scan("本地识别进程异常")
+                return
+            if event == "progress":
+                i, stage = args
+                self.message.setText(f"{stage} · 第 {i+1}/{len(self.doc)} 页")
+            elif event == "page":
+                i, source, boxes = args
+                self.pending_stats[i] = (source, len(boxes))
+                self.pending.extend(Region(i, tuple(b), name) for b, name in boxes)
+                self.progress.setValue(i+1)
+            elif event == "done":
+                if len(self.pending_stats) != len(self.doc):
+                    self.cancel_scan("识别结果不完整")
+                    return
+                self.stats = self.pending_stats
+                for i, (source, count) in self.stats.items():
+                    item = self.pages.item(i)
+                    item.setText(f"第 {i+1} 页 · {count} 处")
+                    item.setToolTip(f"最近识别：{source}，{count} 处候选")
+                self.preview.setChecked(False)
+                self.thumbnails()
+                self.replace([r for r in self.regions if r.label == "手动"] + self.pending)
+                count = len(self.pending)
+                cached = sum("缓存" in source for source, _ in self.stats.values())
+                self.finish_scan(f"完成 · {count} 处 · 缓存复用 {cached} 页")
+                if not count:
+                    QMessageBox.information(self, "未找到匹配",
+                        "未找到自动匹配项。请检查关键词、切换 OCR 图像识别或手动框选。")
+            elif event == "error":
+                self.cancel_scan(args[0])
+                QMessageBox.warning(self, "识别未完成", args[0])
+
+    def stop_worker(self):
+        child, self.worker = self.worker, None
+        if child:
+            child.kill()
+            child.waitForFinished(1500)
+            child.deleteLater()
+
+    def worker_error(self, *args):
+        if self.sender() is self.worker:
+            self.cancel_scan("识别进程退出，请重试")
+
+    def cancel_scan(self, reason=False):
+        self.stop_worker()
+        self.progress.setValue(0)
+        self.finish_scan(reason or "已取消 · 保留原标记")
+
+    def finish_scan(self, message):
+        self.pending, self.pending_stats = [], {}
+        self.busy = False
+        self.cancel.hide()
+        self.split.setEnabled(True)
+        for i in range(self.bar.count()):
+            widget = self.bar.itemAt(i).widget()
+            if widget:
+                widget.setEnabled(True)
+        self.message.setText(message)
+        self.update_status()
 
     def save_as(self):
         path, _ = QFileDialog.getSaveFileName(self, "另存为新文件", str(Path(self.doc.name).with_name(
