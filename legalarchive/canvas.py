@@ -53,6 +53,7 @@ class Canvas(QGraphicsView):
         self.bounds = QRectF(0, 0, page.rect.width * zoom, page.rect.height * zoom)
         self.setSceneRect(self.bounds.adjusted(-18, -18, 18, 18))
         self.page, self.zoom, self.preview = page.number, zoom, preview
+        self.page_rect = page.rect
         self.setCursor(Qt.OpenHandCursor if preview else Qt.CrossCursor)
         self.setDragMode(QGraphicsView.ScrollHandDrag if preview else QGraphicsView.NoDrag)
         if not preview:
@@ -61,21 +62,29 @@ class Canvas(QGraphicsView):
                     x, y, a, b = r.box
                     rect = QRectF(x*zoom, y*zoom, (a-x)*zoom, (b-y)*zoom)
                     item = self.scene().addRect(rect)
-                    item.setToolTip(r.label + " · 拖动移动，拖右下角调整大小")
+                    item.setToolTip(r.describe() + " · 拖动移动，拖右下角调整大小")
                     self.items_map[r] = item
         self.select(active)
 
     def select(self, active):
         self.active = active if active in self.items_map else None
         for r, item in self.items_map.items():
-            color = QColor("#1659d3" if r == self.active else "#e15a31")
-            item.setPen(QPen(color, 2 if r == self.active else 1))
+            large = r.large(self.page_rect)
+            color = QColor("#1659d3" if r == self.active else "#bd005b" if large else "#e15a31")
+            item.setPen(QPen(color, 3 if large else 2 if r == self.active else 1,
+                             Qt.DashLine if large else Qt.SolidLine))
             color.setAlpha(70)
             item.setBrush(QBrush(color))
         self.selected.emit(self.active)
         self.viewport().update()
 
     def drawForeground(self, painter, rect):
+        for r, item in self.items_map.items():
+            if r.large(self.page_rect):
+                badge = QRectF(item.rect().topLeft(), QRectF(0,0,94,22).size())
+                painter.fillRect(badge,QColor("#bd005b"))
+                painter.setPen(Qt.white)
+                painter.drawText(badge,Qt.AlignCenter,"大框待复核")
         if self.active in self.items_map:
             end = self.items_map[self.active].rect().bottomRight()
             painter.fillRect(QRectF(end.x()-4, end.y()-4, 8, 8), QColor("#1659d3"))

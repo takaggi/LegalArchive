@@ -1,5 +1,4 @@
 """Text extraction and geometry mapping shared by native and OCR recognition."""
-from collections import defaultdict
 from dataclasses import dataclass
 import re
 import unicodedata
@@ -8,6 +7,7 @@ import pymupdf as pdf
 
 
 RULES = {
+    "人名": r"(?:姓名|经办人|联系人|承办人|申请人|受托人|代理人|律师|原告|被告|证人|签收人|负责人|当事人|委托人|收款人|审判员|书记员|(?:^|[，,。;；])(?=[赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦许何吕张孔曹严华金魏陶姜谢邹苏潘范彭鲁韦马方任袁鲍唐费岑薛雷贺倪汤滕罗毕郝安常傅皮齐康伍余元顾孟黄萧尹姚邵汪毛戴宋庞熊纪舒董梁杜闵季贾江郭林钟徐高夏蔡田胡刘丁邓曾肖程冉陆叶廖阮段白侯龙冉赖谭石崔莫秦龚易武向钱温邱段]))[:：]?(?P<value>[\u3400-\u9fff]{2,4}?)(?=先生|女士|律师|于\d|与|向|诉|系|电话|身份证|性别|[，,。;；、()：:]|$)",
     "发票号码": r"(?:电子)?发票(?:号码|号|编号)[:#]?(?P<value>\d{20}|\d{8,12})(?!\d)",
     "法定代表人": r"(?:法定代表人|法人代表)[:：]?(?P<value>[\u3400-\u9fff·]{2,16}?)(?=职务|联系电话|身份证|电话|性别|住所|地址|系该|[^\u3400-\u9fff·]|$)",
     "企业住所": r"(?:企业住所|公司住所|注册地址|住所地?|经营场所)[:：]?(?P<value>[^,;。；]{3,100}?)(?=法定代表人|统一社会信用代码|联系电话|电话|邮编|[,;。；]|$)",
@@ -19,7 +19,7 @@ RULES = {
     "电子邮箱": r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
     "统一社会信用代码": r"(?<![a-z0-9])[0-9a-hj-npqrtuwxy]{18}(?![a-z0-9])",
 }
-VISUAL_RULES = ("二维码", "印章")
+VISUAL_RULES = ("二维码", "印章", "手写签名", "指纹")
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,22 @@ class Region:
     page: int
     box: tuple[float, float, float, float]
     label: str = "手动"
+    source: str = "人工框选"
+    confidence: float | None = None
+
+    def large(self, bounds):
+        if self.label == "手动":
+            return False
+        r = pdf.Rect(self.box)
+        w, h = sorted((r.width, r.height))
+        return (r.get_area() >= bounds.get_area() * .10 or
+                (self.source=="QR 定位图案不足" and r.get_area() > bounds.get_area()*.015) or
+                (self.label not in VISUAL_RULES and w >= 46 and h >= 108) or
+                (self.label in VISUAL_RULES and h > 210))
+
+    def describe(self):
+        score = f"OCR 行置信度 {self.confidence:.0%}" if self.confidence is not None else "无模型置信度"
+        return f"{self.label} · {self.source} · {score}"
 
 
 def normalize(s):
@@ -74,41 +90,59 @@ def needs_ocr(page, rows, keywords, matches):
     text = "".join(word for row in rows for word, _ in row)
     bad = sum(ch == "\ufffd" or unicodedata.category(ch) == "Co" for ch in text)
     # Large raster regions can contain additional text even next to a good text layer.
-    area = page.rect.get_area()
-    if any(pdf.Rect(i["bbox"]).get_area() >= area * .025 for i in page.get_image_info()):
+    if page.get_image_info():
         return True
     if len(text) < 4 or bad or any(not pdf.Rect(b).get_area() for row in rows for _, b in row):
         return True
-    if keywords and (not any(r.label == "关键词" for r in matches)
-                     or any(word not in normalize(text) for word in keywords)):
+    # An absent keyword alone is normal on a clean digital page. Keep the image
+    # fallback for small insets, vector glyphs, invisible layers and sparse text.
+    if len(text) < 16 or "\x00" in text:
         return True
-    return not matches and (len(text) < 16 or not any("\u3400" <= c <= "\u9fff" for c in text))
+    if any(span["type"] == 3 or span["opacity"] < .3 for span in page.get_texttrace()):
+        return True
+    if sum(len(path["items"]) for path in page.get_cdrawings()) > 100:
+        return True
+    if keywords and not any(r.label=="关键词" for r in matches):
+        return not any("\u3400" <= c <= "\u9fff" for c in text) or len(rows)<2
+    return False
 
 
 def match_rows(page, rows, keywords, enabled, *, ocr=False):
     chars, positions, spans = [], [], []
     for row, line in enumerate(rows):
         start = len(chars)
-        for token, box in line:
+        for token, box, *score in line:
             for ch in normalize(token):
                 chars.append(ch)
-                positions.append((row, box))
+                positions.append((row, box, score[0] if score else None))
         if start < len(chars):
             spans.append((start, len(chars)))
     content = "".join(chars)
     found = {}
 
     def add(i, j, label):
-        groups = defaultdict(pdf.Rect)
-        for row, bbox in positions[i:j]:
-            groups[row] |= pdf.Rect(bbox)
-        for rect in groups.values():
+        groups = []
+        for row, bbox, score in positions[i:j]:
+            b = pdf.Rect(bbox)
+            if not groups or row != groups[-1][0]:
+                groups.append((row, b, score))
+                continue
+            prev = groups[-1][1]
+            # Do not bridge columns, lines or distant OCR tokens.
+            if (max(prev.x0-b.x1,b.x0-prev.x1) > max(16,b.height*1.4)
+                    or max(prev.y0-b.y1,b.y0-prev.y1) > max(6,b.height*.25)
+                    or (not ocr and abs(b.y0-prev.y0) > .65*b.height and prev.width>2*b.width)):
+                groups.append((row, b, score))
+            else:
+                prev.include_rect(b)
+        for _, rect, score in groups:
             if rect.is_empty:
                 continue
             pad = max(3, min(10, rect.height * .23)) if ocr else 2
             rect = ((rect * page.rotation_matrix) + (-pad, -pad, pad, pad)) & page.rect
             if not rect.is_empty:
-                found.setdefault(tuple(rect), Region(page.number, tuple(rect), label))
+                found.setdefault(tuple(rect), Region(page.number, tuple(rect), label,
+                                 "PaddleOCR" if ocr else "PDF 文字层", score))
 
     for word in dict.fromkeys(map(normalize, keywords)):
         if not word:
@@ -145,8 +179,11 @@ def merge(regions, additions):
             if old.page != r.page or old.label != r.label:
                 continue
             a = pdf.Rect(old.box)
-            if (a & b).get_area() >= .7 * min(a.get_area(), b.get_area()):
-                out[i] = Region(r.page, tuple(a | b), r.label)
+            if (a & b).get_area() >= .60 * max(a.get_area(), b.get_area()) and (
+                    a | b).get_area() <= 1.65*min(a.get_area(),b.get_area()):
+                source = old.source if old.source == r.source else "文字层 + OCR"
+                out[i] = Region(r.page, tuple(a | b), r.label, source,
+                                r.confidence if r.confidence is not None else old.confidence)
                 break
         else:
             out.append(r)

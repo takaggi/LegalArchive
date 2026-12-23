@@ -53,7 +53,7 @@ def button(title, callback, primary=False):
 class Window(QMainWindow, Scanning):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LegalArchive V0.2.1  ·  律师智能卷宗归档助手")
+        self.setWindowTitle("LegalArchive V0.2.2  ·  律师智能卷宗归档助手")
         self.init_scan()
         self.worker = None
         self.stats = {}
@@ -115,11 +115,11 @@ class Window(QMainWindow, Scanning):
         panel.setObjectName("panel")
         area.setWidget(panel)
         right = QVBoxLayout(panel)
-        right.setSpacing(10)
+        right.setSpacing(6)
         right.addWidget(label("敏感关键词"))
         self.words = QPlainTextEdit()
         self.words.setPlaceholderText("每行一个关键词\n例如：张某某\n示例科技有限公司")
-        self.words.setFixedHeight(76)
+        self.words.setFixedHeight(66)
         right.addWidget(self.words)
         right.addWidget(label("自动识别"))
         self.mode = QComboBox()
@@ -138,11 +138,25 @@ class Window(QMainWindow, Scanning):
             self.checks[name] = cb
         self.find = button("识别全部页面", self.scan, True)
         right.addWidget(self.find)
-        note = label("本地识别可能漏检或误报。重新识别会替换自动结果，保留手动框。", "note")
+        note = label("本地识别需复核。重扫保留手动框。", "note")
         note.setWordWrap(True)
         right.addWidget(note)
         right.addWidget(label("审核与调整"))
+        self.filter = QComboBox()
+        self.filter.addItems(["全部区域", "大框待复核", "关键词", *RULES, *VISUAL_RULES, "手动"])
+        self.filter.currentIndexChanged.connect(self.filter_changed)
+        self.filter.setMinimumHeight(29)
+        right.addWidget(self.filter)
+        self.filter_note = label("", "note")
+        right.addWidget(self.filter_note)
+        review = QHBoxLayout()
+        self.next_match = button("下一匹配页", self.jump_match)
+        self.batch = button("批量删除", self.batch_delete)
+        review.addWidget(self.next_match)
+        review.addWidget(self.batch)
+        right.addLayout(review)
         self.info = label("在页面上拖动鼠标即可框选", "note")
+        self.info.setWordWrap(True)
         right.addWidget(self.info)
         actions = QHBoxLayout()
         self.undo_btn = button("撤销", self.undo)
@@ -150,11 +164,11 @@ class Window(QMainWindow, Scanning):
         actions.addWidget(self.undo_btn)
         actions.addWidget(self.delete_btn)
         right.addLayout(actions)
-        hint = label("点击选框后拖动可移动，拖动右下角可调整大小。调整后视为手动框。", "note")
+        hint = label("拖框移动，拖右下角缩放。调整后转为手动框。", "note")
         hint.setWordWrap(True)
         right.addWidget(hint)
         right.addStretch()
-        warn = label("请逐页复核。导出为图片型 PDF，全部文字将不可检索，原签名失效。", "note")
+        warn = label("导出含全部标记，文字不可检索，原签名失效。", "note")
         warn.setWordWrap(True)
         right.addWidget(warn)
         self.save = button("导出脱敏副本", self.save_as, True)
@@ -221,6 +235,8 @@ class Window(QMainWindow, Scanning):
         self.doc.close()
         self.doc = None
         self.regions, self.history, self.icons, self.stats = [], [], [], {}
+        self.dimensions = []
+        self.filter.setCurrentIndex(0)
         self.pages.clear()
         self.canvas.display_empty()
         self.words.clear()
@@ -270,7 +286,9 @@ class Window(QMainWindow, Scanning):
                     raise ValueError("请选择非空、无需密码的 PDF。")
                 self.progress.setMaximum(len(doc))
                 icons = []
+                dimensions = []
                 for i, page in enumerate(doc):
+                    dimensions.append(page.rect)
                     icons.append(QIcon(bitmap(render(page, min(102/page.rect.width, 136/page.rect.height)))))
                     if i % 8 == 7:
                         pdf.TOOLS.store_shrink(75)
@@ -283,6 +301,7 @@ class Window(QMainWindow, Scanning):
             self.doc = doc
             self.stamp = [stat.st_size, stat.st_mtime_ns]
             self.icons = icons
+            self.dimensions = dimensions
             self.regions, self.history = [], []
             self.preview.setChecked(False)
             self.words.clear()
@@ -313,11 +332,51 @@ class Window(QMainWindow, Scanning):
         self.undo_btn.setEnabled(bool(self.history))
         self.delete_btn.setEnabled(self.canvas.active is not None)
         self.percent.setText(f"{self.zoom:.0%}")
+        count = sum(self.matches(r) for r in self.regions)
+        large = sum(r.large(self.dimensions[r.page]) for r in self.regions)
+        self.filter_note.setText(f"全卷匹配 {count} 处  ·  大框待复核 {large} 处")
+        self.filter_note.setStyleSheet("color:#b00046;font-weight:bold" if large else "")
+        self.next_match.setEnabled(count>0)
+        self.batch.setEnabled(bool(count and self.filter.currentIndex() and
+                                   self.filter.currentText()!="手动" and not self.scanning
+                                   and not self.preview.isChecked()))
+        self.filter.setEnabled(not self.preview.isChecked())
+
+    def matches(self, r):
+        kind = self.filter.currentText()
+        if kind=="大框待复核":
+            return r.large(self.dimensions[r.page])
+        return kind=="全部区域" or r.label==kind
+
+    def mark_page(self, i):
+        marks = [r for r in self.regions if r.page==i]
+        flag = "⚠ " if any(r.large(self.dimensions[i]) for r in marks) else ""
+        self.pages.item(i).setText(f"{flag}第 {i+1} 页 · {len(marks)} 处")
+
+    def filter_changed(self):
+        if self.doc:
+            self.refresh()
+
+    def jump_match(self):
+        pages = sorted({r.page for r in self.regions if self.matches(r)})
+        if pages:
+            self.pages.setCurrentRow(next((p for p in pages if p>self.index),pages[0]))
+
+    def batch_delete(self):
+        if not self.batch.isEnabled():
+            return
+        targets = {r for r in self.regions if r.label!="手动" and self.matches(r)}
+        pages = len({r.page for r in targets})
+        if targets and QMessageBox.question(self,"确认批量删除",
+                f"删除全卷 {pages} 页共 {len(targets)} 处「{self.filter.currentText()}」？"
+                "手动框保留。可一次撤销。", QMessageBox.Yes|QMessageBox.No, QMessageBox.No)==QMessageBox.Yes:
+            self.replace([r for r in self.regions if r not in targets])
 
     def selection(self, region):
         self.delete_btn.setEnabled(region is not None)
-        self.info.setText("已选中 · " + region.label if region else
-                          "预览中，关闭预览可编辑" if self.preview.isChecked() else "在页面上拖动鼠标即可框选")
+        self.info.setText(("大框待复核 · " if region.large(self.dimensions[region.page]) else "") +
+                          region.describe() if region else
+                          "预览和导出包含全部标记" if self.preview.isChecked() else "点击区域查看类别、来源和置信度")
 
     def jump(self, offset):
         self.pages.setCurrentRow(self.index + offset)
@@ -369,7 +428,8 @@ class Window(QMainWindow, Scanning):
             preview = self.preview.isChecked()
             try:
                 pix = render(page, self.zoom, self.regions if preview else ())
-                self.canvas.display(pix, page, self.zoom, self.regions, preview, active)
+                visible = [r for r in self.regions if r.page == self.index and self.matches(r)]
+                self.canvas.display(pix, page, self.zoom, visible, preview, active)
             except Exception as exc:
                 self.canvas.display_empty()
                 QMessageBox.warning(self, "页面渲染失败", str(exc))
@@ -383,9 +443,13 @@ class Window(QMainWindow, Scanning):
                 self.suppressed.update(r for r in removed if r.label != "手动")
             self.history = self.history[-49:] + [(self.index, removed, new-old)]
             self.regions = regions
+            for i in {r.page for r in old^new}:
+                self.mark_page(i)
         self.refresh(active=active)
 
     def edit(self, old, new):
+        if self.filter.currentText() not in ("全部区域","手动"):
+            self.filter.setCurrentIndex(0)
         self.replace([r for r in self.regions if r not in (old, new)] + [new], new)
 
     def remove(self):
@@ -398,6 +462,8 @@ class Window(QMainWindow, Scanning):
         elif self.history:
             i, removed, added = self.history.pop()
             self.regions = [r for r in self.regions if r not in added and r not in removed] + removed
+            for n in {r.page for r in [*removed,*added]}:
+                self.mark_page(n)
             if self.scanning:
                 self.suppressed.difference_update(removed)
             if self.preview.isChecked():
@@ -406,6 +472,11 @@ class Window(QMainWindow, Scanning):
             self.refresh()
 
     def save_as(self):
+        large = sum(r.large(self.dimensions[r.page]) for r in self.regions)
+        if large and QMessageBox.question(self,"请核对大框",
+                f"有 {large} 处大框。导出包含所有类别（含筛选隐藏区域），确认已复核并继续？",
+                QMessageBox.Yes|QMessageBox.No, QMessageBox.No)!=QMessageBox.Yes:
+            return
         path, _ = QFileDialog.getSaveFileName(self, "另存为新文件", str(Path(self.doc.name).with_name(
             Path(self.doc.name).stem+"_脱敏.pdf")), "PDF (*.pdf)", options=QFileDialog.DontConfirmOverwrite)
         if not path:

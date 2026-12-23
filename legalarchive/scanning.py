@@ -5,7 +5,7 @@ import sys
 from time import monotonic
 
 import pymupdf as pdf
-from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer
 
 from .matching import Region
 
@@ -19,6 +19,7 @@ class Scanning:
     def init_scan(self):
         self.scanning = False
         self.job = 0
+        self.force_cpu = False
         self.clock = QTimer(self)
         self.clock.setInterval(250)
         self.clock.timeout.connect(self.update_time)
@@ -45,25 +46,32 @@ class Scanning:
         self.progress.setValue(0)
         self.update_status()
         self.message.setText("正在启动本地识别…")
-        if self.worker is None:
-            child = QProcess(self)
-            self.worker = child
-            child.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
-            child.setStandardErrorFile(QProcess.nullDevice())
-            child.readyReadStandardOutput.connect(self.events_ready)
-            child.errorOccurred.connect(self.worker_error)
-            child.finished.connect(self.worker_error)
-            child.start(str(Path(sys.executable).with_name("python.exe")),
-                        ["-E", "-s", "-m", "legalarchive.worker"])
         self.request = dict(path=str(Path(self.doc.name).resolve()), stamp=self.stamp,
                             mode=self.mode.currentData(), keywords=self.words.toPlainText().splitlines(),
                             enabled=[k for k, v in self.checks.items() if v.isChecked()], job=self.job)
         self.next_page()
 
+    def start_worker(self):
+        child = QProcess(self)
+        self.worker = child
+        if self.force_cpu:
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert("LEGALARCHIVE_DEVICE", "cpu")
+            child.setProcessEnvironment(env)
+        child.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
+        child.setStandardErrorFile(QProcess.nullDevice())
+        child.readyReadStandardOutput.connect(self.events_ready)
+        child.errorOccurred.connect(self.worker_error)
+        child.finished.connect(self.worker_error)
+        child.start(str(Path(sys.executable).with_name("python.exe")),
+                    ["-E", "-s", "-m", "legalarchive.worker"])
+
     def next_page(self):
         if not self.scanning or self.paused or self.inflight:
             return
         self.inflight = True
+        if self.worker is None:
+            self.start_worker()
         self.request["index"] = self.completed
         if self.worker is None or self.worker.write(json.dumps(self.request).encode("ascii")+b"\n") < 0:
             self.cancel_scan("无法发送识别任务")
@@ -110,7 +118,14 @@ class Scanning:
                 self.ready = args
                 self.apply_page()
             elif event == "error":
-                self.cancel_scan(args[0])
+                if not self.force_cpu and args[0].startswith("识别失败"):
+                    self.stop_worker()
+                    self.force_cpu = True
+                    self.inflight = False
+                    self.message.setText("正在使用独立 CPU 环境重试")
+                    QTimer.singleShot(0,self.next_page)
+                else:
+                    self.cancel_scan(args[0])
 
     def apply_page(self):
         if not self.scanning or self.ready is None:
@@ -122,7 +137,7 @@ class Scanning:
             return
         self.ready = None
         self.inflight = False
-        new = [Region(i, tuple(b), name) for b, name in boxes]
+        new = [Region(i, tuple(b), name, method, score) for b, name, method, score in boxes]
         protected = [pdf.Rect(r.box) for r in self.suppressed if r.page == i]
         if protected:
             new = [r for r in new if not any(
@@ -133,7 +148,7 @@ class Scanning:
         self.regions = new + keep
         self.stats[i] = (source, len(new))
         item = self.pages.item(i)
-        item.setText(f"第 {i+1} 页 · {len(new)} 处")
+        self.mark_page(i)
         item.setToolTip(f"最近识别：{source}，{len(new)} 处候选")
         self.completed += 1
         self.total_hits += len(new)
@@ -165,7 +180,13 @@ class Scanning:
         if self.sender() is self.worker:
             self.stop_worker()
             if self.scanning:
-                self.cancel_scan("识别进程退出，请重试")
+                if not self.force_cpu:
+                    self.force_cpu = True
+                    self.inflight = False
+                    self.message.setText("识别进程退出，使用 CPU 重试")
+                    QTimer.singleShot(0,self.next_page)
+                else:
+                    self.cancel_scan("识别进程退出，请重试")
 
     def cancel_scan(self, reason=False):
         if not self.scanning:

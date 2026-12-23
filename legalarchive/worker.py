@@ -16,31 +16,55 @@ class Session:
         self.cache = {}
         self.model = None
         self.shapes = {}
+        self.native = {}
+        self.require_image = {}
         self.doc = None
 
     def page(self, page, mode, keywords, enabled, report):
         rows, regions = [], []
         if mode != "ocr":
             try:
-                rows = native_rows(page)
+                if page.number not in self.native:
+                    rows = native_rows(page)
+                    self.native[page.number] = zlib.compress(json.dumps(rows,ensure_ascii=False).encode(),2)
+                else:
+                    rows = json.loads(zlib.decompress(self.native[page.number]))
                 regions = detect(page, keywords, enabled, rows)
             except Exception:
                 if mode == "text":
                     raise
+                self.require_image[page.number] = True
         source = "文字" if rows else "无文字"
-        if mode == "ocr" or (mode == "auto" and needs_ocr(page, rows, keywords, regions)):
+        if mode == "auto" and page.number not in self.require_image:
+            try:
+                self.require_image[page.number] = needs_ocr(page, rows, [], regions)
+            except Exception:
+                self.require_image[page.number] = True
+        missing_script = (any("\u3400" <= c <= "\u9fff" for word in keywords for c in word)
+                          and not any("\u3400" <= c <= "\u9fff" for row in rows for token,_ in row for c in token))
+        if mode == "ocr" or (mode == "auto" and (self.require_image[page.number]
+                or page.number in self.cache or missing_script or (keywords and len(rows)<2))):
             hit = page.number in self.cache
             if not hit:
-                if self.model is None:
-                    report("加载本地模型")
-                    self.model = create()
-                report("OCR 识别")
-                ocr_rows = read_page(self.model, page)
+                try:
+                    if self.model is None:
+                        report("加载本地模型")
+                        self.model = create()
+                    report("OCR · " + self.model.legal_device.upper())
+                    ocr_rows = read_page(self.model, page)
+                except Exception:
+                    if self.model is not None and self.model.legal_device=="cpu":
+                        raise
+                    report("GPU 不可用，切换 CPU")
+                    self.model = None
+                    self.model = create("cpu")
+                    ocr_rows = read_page(self.model, page)
                 self.cache[page.number] = zlib.compress(json.dumps(ocr_rows, ensure_ascii=False).encode(), 2)
             else:
                 ocr_rows = json.loads(zlib.decompress(self.cache[page.number]))
             regions = merge(regions, match_rows(page, ocr_rows, keywords, enabled, ocr=True))
             source = ("混合" if rows else "OCR") + ("·缓存" if hit else "")
+            source += "·" + self.model.legal_device.upper()
             if not ocr_rows:
                 source += "·未读出"
         if any(k in enabled for k in VISUAL_RULES):
@@ -73,7 +97,9 @@ class Session:
             regions, source = self.page(self.doc[i], req["mode"], keywords, req["enabled"], report)
             if i % 8 == 7:
                 pdf.TOOLS.store_shrink(75)
-            send("page", i, source, [(r.box, r.label) for r in regions])
+            payload = [(r.box, r.label, r.source, r.confidence) if "job" in req
+                       else (r.box, r.label) for r in regions]
+            send("page", i, source, payload)
         if "index" not in req:
             send("done")
 
