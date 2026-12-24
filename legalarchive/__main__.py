@@ -8,7 +8,9 @@ from PySide6.QtWidgets import (
     QLabel, QListWidget, QListWidgetItem, QPlainTextEdit, QCheckBox, QProgressBar,
     QFileDialog, QMessageBox, QSplitter, QScrollArea, QAbstractItemView, QComboBox, QDialog,
 )
-from .engine import RULES, render, export
+from . import __version__
+from .engine import RULES, render
+from .exporting import ExportJob
 from .matching import VISUAL_RULES
 from .scanning import Scanning
 from .canvas import Canvas, bitmap
@@ -53,7 +55,8 @@ def button(title, callback, primary=False):
 class Window(QMainWindow, Scanning):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LegalArchive V0.2.3  ·  律师智能卷宗归档助手")
+        self.setWindowTitle(f"LegalArchive V{__version__}  ·  律师智能卷宗归档助手")
+        self.export_job = None
         self.init_scan()
         self.worker = None
         self.stats = {}
@@ -205,6 +208,9 @@ class Window(QMainWindow, Scanning):
         bottom.insertStretch(1)
         bottom.addWidget(self.pause)
         bottom.addWidget(self.cancel)
+        self.cancel_export_btn = button("取消导出", self.cancel_export)
+        self.cancel_export_btn.hide()
+        bottom.addWidget(self.cancel_export_btn)
         for seq, func in [("Ctrl+O", self.choose), ("Ctrl+Z", self.undo), ("Delete", self.remove)]:
             shortcut = QShortcut(seq, self)
             shortcut.activated.connect(func)
@@ -232,6 +238,10 @@ class Window(QMainWindow, Scanning):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def closeEvent(self, event):
+        if self.export_job:
+            self.cancel_export()
+            event.ignore()
+            return
         if self.scanning:
             self.cancel_scan()
         if self.busy or not self.confirm():
@@ -327,11 +337,12 @@ class Window(QMainWindow, Scanning):
         self.task("正在生成缩略图", read)
 
     def update_status(self):
-        self.close_btn.setEnabled(bool(self.doc) and not self.scanning)
-        self.find.setEnabled(bool(self.doc) and not self.scanning)
-        self.review_names.setEnabled(bool(self.suggestions) and not self.scanning and bool(self.doc))
+        self.close_btn.setEnabled(bool(self.doc) and not self.busy)
+        self.find.setEnabled(bool(self.doc) and not self.busy)
+        self.review_names.setEnabled(bool(self.suggestions) and not self.busy and bool(self.doc))
         self.review_names.setText(f"确认人名并全文复查（{len(self.suggestions)}）")
-        for w in [self.open_btn, self.mode, self.name_mode, self.words, *self.checks.values()]:
+        self.open_btn.setEnabled(not self.busy)
+        for w in [self.mode, self.name_mode, self.words, *self.checks.values()]:
             w.setEnabled(not self.scanning)
         for w in self.controls:
             w.setEnabled(bool(self.doc))
@@ -341,7 +352,7 @@ class Window(QMainWindow, Scanning):
         auto = sum(r.label != "手动" for r in self.regions)
         here = sum(r.page == self.index for r in self.regions)
         self.status.setText(f"第 {self.index+1 if n else 0} / {n} 页     自动识别 {auto} 处     手动 {len(self.regions)-auto} 处     本页 {here} 处")
-        self.save.setEnabled(bool(self.regions) and not self.scanning)
+        self.save.setEnabled(bool(self.regions) and not self.busy)
         self.undo_btn.setEnabled(bool(self.history))
         self.delete_btn.setEnabled(self.canvas.active is not None)
         self.percent.setText(f"{self.zoom:.0%}")
@@ -525,6 +536,8 @@ class Window(QMainWindow, Scanning):
             self.refresh()
 
     def save_as(self):
+        if self.busy or not self.doc or not self.regions:
+            return
         large = sum(r.large(self.dimensions[r.page]) for r in self.regions)
         if large and QMessageBox.question(self,"请核对大框",
                 f"有 {large} 处大框。导出包含所有类别（含筛选隐藏区域），确认已复核并继续？",
@@ -537,15 +550,50 @@ class Window(QMainWindow, Scanning):
         target = Path(path)
         if not target.suffix:
             target = target.with_suffix(".pdf")
-        if target.exists():
-            QMessageBox.warning(self, "禁止覆盖", "文件已存在，请选择新文件名。")
+        try:
+            job = ExportJob(self, target)
+        except (ValueError, FileExistsError) as exc:
+            QMessageBox.warning(self, "无法导出", str(exc))
             return
+        except OSError:
+            QMessageBox.warning(self, "无法导出", "请检查目标文件名和目录权限。")
+            return
+        self.busy = True
+        self.export_job = job
+        self.update_status()
+        self.progress.setRange(0, job.total)
+        self.timing.show()
+        self.message.setText("导出中 · 新修改仅用于下次导出")
+        self.cancel_export_btn.setEnabled(True)
+        self.cancel_export_btn.show()
+        job.updated.connect(self.export_progress)
+        job.completed.connect(self.export_finished)
+        job.begin()
 
-        def write():
-            export(self.doc, target, self.regions, self.tick)
-            QMessageBox.information(self, "导出完成", f"已生成图片型副本，请复核后再分享。\n{target}")
+    def export_progress(self, pages, text):
+        self.timing.setText(text)
+        self.progress.setValue(pages)
 
-        self.task("正在重建脱敏副本", write)
+    def cancel_export(self):
+        if self.export_job:
+            self.cancel_export_btn.setEnabled(False)
+            self.message.setText("正在取消导出并清理临时文件…")
+            self.export_job.cancel()
+
+    def export_finished(self, error):
+        job, self.export_job = self.export_job, None
+        self.busy = False
+        self.cancel_export_btn.hide()
+        self.update_status()
+        if error:
+            self.message.setText("导出未完成")
+            QMessageBox.warning(self, "导出未完成", error)
+        elif job.cancelled:
+            self.message.setText("导出已取消 · 当前标记已保留")
+        else:
+            self.message.setText("已按导出开始时的标记生成副本")
+            QMessageBox.information(self, "导出完成",
+                f"已生成图片型副本。导出期间的修改未包含在内，请复核后再分享。\n{job.target}")
 
 
 if __name__ == "__main__":

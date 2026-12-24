@@ -156,6 +156,7 @@ def test_ui(sample, monkeypatch):
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(output), ""))
     monkeypatch.setattr(QMessageBox, "information", lambda *a: None)
     w.save.click()
+    wait_task(w)
     with pdf.open(output) as result:
         assert len(result) == 3 and not result[1].get_text()
         result[0].get_pixmap().save(".cache/result02.png")
@@ -169,12 +170,17 @@ def test_ui(sample, monkeypatch):
     w.close()
 
 
-def wait_scan(w):
+def wait_task(w):
     from time import monotonic
     deadline = monotonic() + 90
     while w.busy and monotonic() < deadline:
         QTest.qWait(30)
-    assert not w.busy and w.worker is not None, w.message.text()
+    assert not w.busy, w.message.text()
+
+
+def wait_scan(w):
+    wait_task(w)
+    assert w.worker is not None, w.message.text()
 
 
 def test_live_ocr_ui(tmp_path, monkeypatch):
